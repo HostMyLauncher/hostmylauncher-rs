@@ -340,6 +340,74 @@ async fn unchanged_regular_file_is_skipped_and_modified_stale_file_is_preserved(
     assert!(saved["files"].get("keep.txt").is_some());
 }
 
+/// The manifest stores paths with the platform's separator, so on Windows a
+/// nested file dropped by the provider used to fail every later sync.
+#[tokio::test]
+async fn nested_files_dropped_by_the_provider_are_removed() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().join("instance");
+    let manifest = sandbox.path().join("manifest.json");
+    let server = FileServer::new(b"managed".to_vec());
+    let client = client(&server);
+    let old_overrides = archive("config/deep/old.txt", b"old");
+    let old_zip = FileServer::new(old_overrides.clone());
+    client
+        .sync_instance_files(
+            &[
+                server.remote("mods/keep.jar", 7),
+                server.remote("mods/example-0.1.jar", 7),
+                old_zip.remote("overrides.zip", old_overrides.len()),
+            ],
+            &root,
+            &manifest,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+    let new_overrides = archive("config/deep/new.txt", b"new");
+    let new_zip = FileServer::new(new_overrides.clone());
+    let report = client
+        .sync_instance_files(
+            &[
+                server.remote("mods/keep.jar", 7),
+                server.remote("mods/example-0.2.jar", 7),
+                new_zip.remote("overrides.zip", new_overrides.len()),
+            ],
+            &root,
+            &manifest,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(report.removed, 2);
+    assert!(!root.join("mods/example-0.1.jar").exists());
+    assert!(!root.join("config/deep/old.txt").exists());
+    assert_eq!(read(root.join("mods/keep.jar")), b"managed");
+    assert_eq!(read(root.join("mods/example-0.2.jar")), b"managed");
+    assert_eq!(read(root.join("config/deep/new.txt")), b"new");
+}
+
+/// On a case-insensitive disk both names are the same file: removing the old
+/// one after installing the new one would delete what was just installed.
+#[tokio::test]
+async fn renaming_only_the_case_keeps_the_file() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().join("instance");
+    let manifest = sandbox.path().join("manifest.json");
+    let server = FileServer::new(b"managed".to_vec());
+    let client = client(&server);
+    for name in ["mods/Example.jar", "mods/example.jar"] {
+        client
+            .sync_instance_files(&[server.remote(name, 7)], &root, &manifest, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(read(root.join(name)), b"managed");
+    }
+    assert_eq!(std::fs::read_dir(root.join("mods")).unwrap().count(), 1);
+}
+
 #[tokio::test]
 async fn extracting_overrides_replaces_existing_regular_file() {
     let sandbox = tempfile::tempdir().unwrap();
