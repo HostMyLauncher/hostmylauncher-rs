@@ -272,11 +272,23 @@ impl Client {
         }
 
         let mut obsolete = Vec::new();
+        let desired_ignoring_case: BTreeMap<String, &String> = desired
+            .keys()
+            .map(|path| (path.to_lowercase(), path))
+            .collect();
         for (path, old) in &previous.files {
             if desired.contains_key(path) {
                 continue;
             }
-            let target = root.join(safe_entry_path(path)?);
+            let target = root.join(manifest_entry_path(path)?);
+            // Renamed only in case: on a case-insensitive disk it is the very
+            // file being installed, so removing it would delete the new one.
+            if desired_ignoring_case
+                .get(&path.to_lowercase())
+                .is_some_and(|renamed| is_same_file(&target, &root.join(renamed)))
+            {
+                continue;
+            }
             reject_manifest_conflict(&target, &manifest_target)?;
             validate_real_directory(target.parent().expect("rooted file has a parent"), &root)?;
             // Inspect the final component before hashing: never follow a stale
@@ -822,6 +834,25 @@ fn safe_entry_path(name: &str) -> Result<PathBuf> {
     Ok(safe)
 }
 
+/// Path of a manifest key. Keys are written by this crate with the platform's
+/// separator (`\` on Windows), which `safe_entry_path` refuses because provider
+/// paths and zip entries never use it. Everything else is checked the same way.
+fn manifest_entry_path(key: &str) -> Result<PathBuf> {
+    if cfg!(windows) {
+        safe_entry_path(&key.replace('\\', "/"))
+    } else {
+        safe_entry_path(key)
+    }
+}
+
+/// Whether both paths exist and name the same directory entry.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Validates every existing parent without creating anything or following links.
 /// Missing suffixes are allowed; creation happens only after this whole check.
 fn validate_real_directory(path: &Path, root: &Path) -> Result<()> {
@@ -1091,6 +1122,29 @@ mod tests {
         let zip = archive(&[("config\\example.txt", b"no")]);
         let destination = tempfile::tempdir().unwrap();
         assert!(extract_overrides(zip.path(), destination.path()).is_err());
+    }
+
+    #[test]
+    fn manifest_keys_cannot_leave_the_root() {
+        for key in [
+            "",
+            "..\\out.txt",
+            "mods\\..\\..\\out.txt",
+            "../out.txt",
+            "/out.txt",
+        ] {
+            assert!(manifest_entry_path(key).is_err(), "{key}");
+        }
+        if cfg!(windows) {
+            for key in ["C:\\out.txt", "C:out.txt", "\\\\server\\share\\out.txt"] {
+                assert!(manifest_entry_path(key).is_err(), "{key}");
+            }
+        }
+        let native = Path::new("mods").join("a.jar");
+        assert_eq!(
+            manifest_entry_path(&native.to_string_lossy()).unwrap(),
+            native
+        );
     }
 
     #[test]
